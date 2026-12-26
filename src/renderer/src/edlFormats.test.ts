@@ -1,5 +1,6 @@
 import { it, describe, expect, test } from 'vitest';
 
+import { UserFacingError } from '../errors';
 import type { Otio } from './edlFormats';
 import { parseSrtToSegments, formatSrt, parseYouTube, formatYouTube, parseMplayerEdl, parseXmeml, parseFcpXml, parseCsv, parseCsvTime, getFrameValParser, formatCsvFrames, getFrameCountRaw, parsePbf, parseDvAnalyzerSummaryTxt, parseCutlist, parseDjiGps1, parseOtio, parseDjiGps2 } from './edlFormats';
 import { readFixture, readFixtureBinary } from './test/util';
@@ -281,6 +282,21 @@ it('parses csv with timestamps', () => {
     { end: 1, name: 'D', start: 0 },
     { end: 1.99, name: 'E', start: 1.01 },
     { start: 2, name: 'F', end: 3 },
+  ]);
+});
+
+it.each(['oops,3,Scene', '1,oops,Scene'])('rejects an unreadable CSV timestamp: %s', (row) => {
+  expect(() => parseCsv(row, parseCsvTime)).toThrow(UserFacingError);
+});
+
+it('rejects a non-finite CSV frame count', () => {
+  expect(() => parseCsv('0,Infinity,Scene', getFrameValParser(25))).toThrow(UserFacingError);
+});
+
+it('preserves blank CSV timestamp fields', () => {
+  expect(parseCsv(' ,3,From start\n1, ,Marker', parseCsvTime)).toStrictEqual([
+    { start: 0, end: 3, name: 'From start' },
+    { start: 1, end: undefined, name: 'Marker' },
   ]);
 });
 

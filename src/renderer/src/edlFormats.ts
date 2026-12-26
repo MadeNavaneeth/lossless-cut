@@ -64,7 +64,16 @@ export function parseCsv(csvStr: string, parseTimeFn: (a: string) => number | un
   // from header
   let tagsKeys: string[] | undefined;
 
-  const mapped = rows.flatMap(([start, end, name, ...tagsColumns], rowIndex) => {
+  const parseTimestamp = (value: string) => {
+    if (value.trim() === '') return undefined;
+    const time = parseTimeFn(value);
+    if (time == null || !Number.isFinite(time)) {
+      throw new UserFacingError(i18n.t('Invalid start or end value. Must contain a number of seconds'));
+    }
+    return time;
+  };
+
+  return rows.flatMap(([start, end, name, ...tagsColumns], rowIndex) => {
     invariant(start != null, `Row ${rowIndex + 1} has no start time`);
 
     if (rowIndex === 0
@@ -80,8 +89,8 @@ export function parseCsv(csvStr: string, parseTimeFn: (a: string) => number | un
     }
 
     return [{
-      start: parseTimeFn(start) ?? 0,
-      ...(end != null && { end: parseTimeFn(end) }),
+      start: parseTimestamp(start) ?? 0,
+      ...(end != null && { end: parseTimestamp(end) }),
       ...(name != null && { name: name?.trim() }),
       ...(tagsColumns.length > 0 && {
         tags: Object.fromEntries(tagsColumns.flatMap((tagValue, tagIndex) => {
@@ -94,13 +103,6 @@ export function parseCsv(csvStr: string, parseTimeFn: (a: string) => number | un
       }),
     }];
   });
-
-  if (mapped.some(({ start, end }) => Number.isNaN(start) || (end !== undefined && Number.isNaN(end)))) {
-    console.log(mapped);
-    throw new UserFacingError(i18n.t('Invalid start or end value. Must contain a number of seconds'));
-  }
-
-  return mapped;
 }
 
 export async function parseCutlist(clStr: string) {
