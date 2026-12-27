@@ -3,15 +3,14 @@ import sortBy from 'lodash/sortBy';
 import useDebounceOld from 'react-use/lib/useDebounce'; // Want to phase out this
 import { useTranslation } from 'react-i18next';
 
-import type { Frame } from '../ffmpeg';
+import type { CachedKeyframe } from '../util/keyframeCache';
+import { cacheKeyframeRead, findAdjacentKeyframeTime } from '../util/keyframeCache';
 // eslint-disable-next-line unicorn-js/consistent-compound-words -- TODO fix (new rule in @mifi/lint-config)
 import { readFramesAroundTime, findNearestKeyFrameTime as ffmpegFindNearestKeyFrameTime, readFrames } from '../ffmpeg';
 import type { FFprobeStream } from '../../../common/ffprobe';
 import { getFrameCountRaw } from '../edlFormats';
 import type { HandleError } from '../contexts';
 
-
-const toObj = (map: Frame[]) => Object.fromEntries(map.map((frame) => [frame.time, frame]));
 
 function useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream, detectedFps, ffmpegExtractWindow, maxKeyframes, currentCutSegOrWholeTimeline, setWorking, setMaxKeyframes, handleError }: {
   keyframesEnabled: boolean,
@@ -30,12 +29,13 @@ function useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream, 
 
   // eslint-disable-next-line @eslint-react/naming-convention-ref-name -- TODO fix (new rule in @mifi/lint-config)
   const readingKeyframesPromise = useRef<Promise<unknown>>(undefined);
-  const [neighbouringKeyFramesMap, setNeighbouringKeyFrames] = useState<Record<string, Frame>>({});
+  const latestReadRequestRef = useRef(0);
+  const [neighbouringKeyFramesMap, setNeighbouringKeyFrames] = useState<Record<string, CachedKeyframe>>({});
 
   const neighbouringKeyFrames = useMemo(() => Object.values(neighbouringKeyFramesMap), [neighbouringKeyFramesMap]);
 
   const keyframeByNumber = useMemo(() => {
-    const map: Record<number, Frame> = {};
+    const map: Record<number, CachedKeyframe> = {};
     if (detectedFps != null) {
       neighbouringKeyFrames.forEach((frame) => {
         map[getFrameCountRaw(detectedFps, frame.time)!] = frame;
@@ -46,6 +46,8 @@ function useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream, 
 
   // eslint-disable-next-line unicorn-js/consistent-compound-words -- TODO fix (new rule in @mifi/lint-config)
   const findNearestKeyFrameTime = useCallback(({ time, direction }: { time: number, direction: number }) => ffmpegFindNearestKeyFrameTime({ frames: neighbouringKeyFrames, time, direction }), [neighbouringKeyFrames]);
+
+  const findAdjacentKeyframe = useCallback((time: number, direction: number) => findAdjacentKeyframeTime(neighbouringKeyFrames, time, direction), [neighbouringKeyFrames]);
 
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => setNeighbouringKeyFrames({}), [filePath, videoStream]);
@@ -59,28 +61,30 @@ function useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream, 
   }, [filePath, videoStream]);
 
   useDebounceOld(() => {
+    latestReadRequestRef.current += 1;
+    const request = latestReadRequestRef.current;
     (async () => {
       // See getIntervalAroundTime
       // We still want to calculate keyframes even if not shouldShowKeyframes because maybe we want to be able to step to the closest keyframe
-      const shouldRun = keyframesEnabled && filePath != null && videoStream && commandedTime != null && !readingKeyframesPromise.current;
+      const shouldRun = keyframesEnabled && filePath != null && videoStream && commandedTime != null;
       if (!shouldRun) return;
+
+      // A seek during a slow read may reach the edge of the old window. Do not drop
+      // the final request: no further seek is possible until that window has loaded.
+      if (readingKeyframesPromise.current) await readingKeyframesPromise.current.catch(() => undefined);
+      if (latestReadRequestRef.current !== request || currentFileRef.current.filePath !== filePath || currentFileRef.current.videoStream !== videoStream) return;
 
       try {
         const promise = readFramesAroundTime({ filePath, aroundTime: commandedTime, streamIndex: videoStream.index, window: ffmpegExtractWindow });
         readingKeyframesPromise.current = promise;
         const newFrames = await promise;
         if (currentFileRef.current.filePath !== filePath || currentFileRef.current.videoStream !== videoStream) return;
-        const newKeyFrames = newFrames.filter((frame) => frame.keyframe);
-        // console.log(newFrames);
-        setNeighbouringKeyFrames((existingKeyFramesMap) => {
-          let existingFrames = Object.values(existingKeyFramesMap);
-          if (existingFrames.length >= maxKeyframes) {
-            existingFrames = sortBy(existingFrames, 'createdAt').slice(newKeyFrames.length);
-          }
-          return {
-            ...toObj(existingFrames),
-            ...toObj(newKeyFrames),
-          };
+        setNeighbouringKeyFrames((existing) => {
+          const old = Object.values(existing);
+          if (old.length < maxKeyframes) return cacheKeyframeRead(newFrames, existing);
+          const added = newFrames.filter((frame) => frame.keyframe).length;
+          const kept = sortBy(old, 'createdAt').slice(added);
+          return cacheKeyframeRead(newFrames, Object.fromEntries(kept.map((frame) => [frame.time, frame])));
         });
       } catch (err) {
         console.error('Failed to read keyframes', err);
@@ -98,9 +102,9 @@ function useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream, 
     try {
       setWorking({ text: t('Reading all keyframes') });
       const newFrames = await readFrames({ filePath, from: start, to: end, streamIndex: videoStream.index });
-      const newKeyFrames = newFrames.filter((frame) => frame.keyframe);
-      setNeighbouringKeyFrames(toObj(newKeyFrames));
-      setMaxKeyframes(newKeyFrames.length);
+      const cache = cacheKeyframeRead(newFrames);
+      setNeighbouringKeyFrames(cache);
+      setMaxKeyframes(Object.keys(cache).length);
     } catch (err) {
       handleError({ err });
     } finally {
@@ -110,7 +114,7 @@ function useKeyframes({ keyframesEnabled, filePath, commandedTime, videoStream, 
 
 
   return {
-    neighbouringKeyFrames, findNearestKeyFrameTime, keyframeByNumber, readAllKeyframes,
+    neighbouringKeyFrames, findNearestKeyFrameTime, findAdjacentKeyframe, keyframeByNumber, readAllKeyframes,
   };
 }
 
